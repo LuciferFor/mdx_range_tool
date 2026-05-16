@@ -1,0 +1,10 @@
+# CMake / Visual Studio build outputs
+build/
+
+# Local release binary copied by build.ps1
+/mdx-range.exe
+
+# Generated test fixtures from tests/make_test_mdx.py
+/tests/sample_*.mdx
+/tests/sample_*.bin
+/tests/war3mapImported/
