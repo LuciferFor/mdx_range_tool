@@ -100,10 +100,33 @@ struct Geoset {
     std::uint32_t materialId = std::numeric_limits<std::uint32_t>::max();
 };
 
+struct ParticleEmitter2 {
+    std::string name;
+    std::int32_t objectId = -1;
+    std::int32_t parentId = -1;
+    Vec3 pivot;
+    double speed = 0.0;
+    double variation = 0.0;
+    double latitude = 0.0;
+    double gravity = 0.0;
+    double lifespan = 0.0;
+    double emissionRate = 0.0;
+    double length = 0.0;
+    double width = 0.0;
+    double tailLength = 0.0;
+    double time = 0.0;
+    double maxSegmentScaling = 0.0;
+    double maxAnimatedEmissionRate = 0.0;
+    bool hasEmissionRateTrack = false;
+    bool squirt = false;
+};
+
 struct Model {
     std::vector<TextureRef> textures;
     std::vector<Material> materials;
     std::vector<Geoset> geosets;
+    std::vector<Vec3> pivots;
+    std::vector<ParticleEmitter2> particleEmitter2s;
     Bounds geometry;
     std::uint64_t vertexCount = 0;
 };
@@ -157,7 +180,10 @@ struct Image {
 
 struct VisualResult {
     Bounds visual;
+    Bounds textured;
+    Bounds particles;
     std::uint64_t sampleCount = 0;
+    std::uint32_t particleEmitter2EstimatedCount = 0;
     std::vector<std::string> warnings;
 };
 
@@ -189,6 +215,14 @@ std::uint16_t ReadU16LE(const std::vector<std::uint8_t>& data, std::size_t offse
 
     return static_cast<std::uint16_t>(data[offset])
         | (static_cast<std::uint16_t>(data[offset + 1]) << 8);
+}
+
+std::int32_t ReadI32LE(const std::vector<std::uint8_t>& data, std::size_t offset) {
+    const std::uint32_t raw = ReadU32LE(data, offset);
+    std::int32_t value = 0;
+    static_assert(sizeof(value) == sizeof(raw), "int32_t must be 32-bit");
+    std::memcpy(&value, &raw, sizeof(value));
+    return value;
 }
 
 float ReadF32LE(const std::vector<std::uint8_t>& data, std::size_t offset) {
@@ -448,6 +482,158 @@ void ParseGEOSChunk(const std::vector<std::uint8_t>& data, std::size_t start, st
     }
 }
 
+void ParsePivots(const std::vector<std::uint8_t>& data, std::size_t start, std::size_t end, Model& model) {
+    constexpr std::size_t pivotSize = 12;
+    if ((end - start) % pivotSize != 0) {
+        throw std::runtime_error("PIVT chunk size is not a multiple of 12 bytes.");
+    }
+
+    for (std::size_t pos = start; pos < end; pos += pivotSize) {
+        model.pivots.push_back({
+            ReadF32LE(data, pos),
+            ReadF32LE(data, pos + 4),
+            ReadF32LE(data, pos + 8),
+        });
+    }
+}
+
+bool TryApplyParticleEmitter2ScalarTrack(
+    const std::vector<std::uint8_t>& data,
+    std::size_t offset,
+    std::size_t limit,
+    const char tag[5],
+    double& maxValue,
+    bool* found,
+    std::size_t& trackEnd) {
+    if (!HasTag(data, offset, tag) || offset + 16 > limit) {
+        return false;
+    }
+
+    const std::uint32_t trackCount = ReadU32LE(data, offset + 4);
+    const std::uint32_t interpolationType = ReadU32LE(data, offset + 8);
+    if (trackCount > 1'000'000U || interpolationType > 3U) {
+        return false;
+    }
+
+    const std::size_t valuesPerTrack = interpolationType > 1U ? 3 : 1;
+    const std::size_t bytesPerTrack = 4 + valuesPerTrack * 4;
+    const std::size_t payloadStart = offset + 16;
+    const std::uint64_t payloadBytes64 = static_cast<std::uint64_t>(trackCount) * bytesPerTrack;
+    if (payloadBytes64 > std::numeric_limits<std::size_t>::max()) {
+        return false;
+    }
+
+    const std::size_t payloadBytes = static_cast<std::size_t>(payloadBytes64);
+    if (payloadStart > limit || payloadBytes > limit - payloadStart) {
+        return false;
+    }
+
+    for (std::uint32_t i = 0; i < trackCount; ++i) {
+        const std::size_t valueOffset = payloadStart + static_cast<std::size_t>(i) * bytesPerTrack + 4;
+        const double value = ReadF32LE(data, valueOffset);
+        if (std::isfinite(value)) {
+            maxValue = std::max(maxValue, value);
+        }
+    }
+
+    if (found != nullptr) {
+        *found = true;
+    }
+    trackEnd = payloadStart + payloadBytes;
+    return true;
+}
+
+void ScanParticleEmitter2Tracks(
+    const std::vector<std::uint8_t>& data,
+    std::size_t start,
+    std::size_t end,
+    ParticleEmitter2& emitter) {
+    for (std::size_t pos = start; pos + 16 <= end; ++pos) {
+        std::size_t trackEnd = pos + 1;
+
+        if (TryApplyParticleEmitter2ScalarTrack(data, pos, end, "KP2E", emitter.maxAnimatedEmissionRate, &emitter.hasEmissionRateTrack, trackEnd)) {
+            pos = trackEnd - 1;
+            continue;
+        }
+
+        if (TryApplyParticleEmitter2ScalarTrack(data, pos, end, "KP2S", emitter.speed, nullptr, trackEnd)) {
+            pos = trackEnd - 1;
+            continue;
+        }
+
+        if (TryApplyParticleEmitter2ScalarTrack(data, pos, end, "KP2L", emitter.latitude, nullptr, trackEnd)) {
+            pos = trackEnd - 1;
+            continue;
+        }
+
+        if (TryApplyParticleEmitter2ScalarTrack(data, pos, end, "KP2N", emitter.length, nullptr, trackEnd)) {
+            pos = trackEnd - 1;
+            continue;
+        }
+
+        if (TryApplyParticleEmitter2ScalarTrack(data, pos, end, "KP2W", emitter.width, nullptr, trackEnd)) {
+            pos = trackEnd - 1;
+            continue;
+        }
+    }
+}
+
+void ResolveParticleEmitter2Pivots(Model& model) {
+    for (ParticleEmitter2& emitter : model.particleEmitter2s) {
+        if (emitter.objectId >= 0 && static_cast<std::size_t>(emitter.objectId) < model.pivots.size()) {
+            emitter.pivot = model.pivots[static_cast<std::size_t>(emitter.objectId)];
+        }
+    }
+}
+
+void ParseParticleEmitter2Chunk(const std::vector<std::uint8_t>& data, std::size_t start, std::size_t end, Model& model) {
+    constexpr std::size_t minNodeSize = 96;
+    constexpr std::size_t fixedEmitterBytes = 171;
+    std::size_t pos = start;
+
+    while (pos + 4 <= end) {
+        const std::size_t emitterStart = pos;
+        const std::uint32_t inclusiveSize = ReadU32LE(data, pos);
+        if (inclusiveSize < 4 + minNodeSize + fixedEmitterBytes || inclusiveSize > end - emitterStart) {
+            throw std::runtime_error("PRE2 ParticleEmitter2 declares an invalid size.");
+        }
+
+        const std::size_t emitterEnd = emitterStart + inclusiveSize;
+        const std::size_t nodeStart = emitterStart + 4;
+        const std::uint32_t nodeSize = ReadU32LE(data, nodeStart);
+        if (nodeSize < minNodeSize || nodeSize > emitterEnd - nodeStart || nodeStart + nodeSize + fixedEmitterBytes > emitterEnd) {
+            throw std::runtime_error("PRE2 ParticleEmitter2 node declares an invalid size.");
+        }
+
+        const std::size_t fixedStart = nodeStart + nodeSize;
+
+        ParticleEmitter2 emitter;
+        emitter.name = ReadNullTerminatedAscii(data, nodeStart + 4, 80);
+        emitter.objectId = ReadI32LE(data, nodeStart + 84);
+        emitter.parentId = ReadI32LE(data, nodeStart + 88);
+        emitter.speed = ReadF32LE(data, fixedStart);
+        emitter.variation = ReadF32LE(data, fixedStart + 4);
+        emitter.latitude = ReadF32LE(data, fixedStart + 8);
+        emitter.gravity = ReadF32LE(data, fixedStart + 12);
+        emitter.lifespan = ReadF32LE(data, fixedStart + 16);
+        emitter.emissionRate = ReadF32LE(data, fixedStart + 20);
+        emitter.length = ReadF32LE(data, fixedStart + 24);
+        emitter.width = ReadF32LE(data, fixedStart + 28);
+        emitter.tailLength = ReadF32LE(data, fixedStart + 48);
+        emitter.time = ReadF32LE(data, fixedStart + 52);
+
+        const double segmentScale0 = std::abs(static_cast<double>(ReadF32LE(data, fixedStart + 95)));
+        const double segmentScale1 = std::abs(static_cast<double>(ReadF32LE(data, fixedStart + 99)));
+        const double segmentScale2 = std::abs(static_cast<double>(ReadF32LE(data, fixedStart + 103)));
+        emitter.maxSegmentScaling = std::max({ segmentScale0, segmentScale1, segmentScale2 });
+        emitter.squirt = ReadU32LE(data, fixedStart + 159) != 0;
+
+        ScanParticleEmitter2Tracks(data, fixedStart + fixedEmitterBytes, emitterEnd, emitter);
+        model.particleEmitter2s.push_back(std::move(emitter));
+        pos = emitterEnd;
+    }
+}
+
 Model ParseMDX(const std::vector<std::uint8_t>& data) {
     if (data.size() < 4 || !HasTag(data, 0, "MDLX")) {
         throw std::runtime_error("Input is not a binary Warcraft III MDX file: missing MDLX magic.");
@@ -476,16 +662,22 @@ Model ParseMDX(const std::vector<std::uint8_t>& data) {
         } else if (tag == "GEOS") {
             sawGEOS = true;
             ParseGEOSChunk(data, payloadStart, payloadEnd, model);
+        } else if (tag == "PIVT") {
+            ParsePivots(data, payloadStart, payloadEnd, model);
+        } else if (tag == "PRE2") {
+            ParseParticleEmitter2Chunk(data, payloadStart, payloadEnd, model);
         }
 
         pos = payloadEnd;
     }
 
-    if (!sawGEOS) {
+    ResolveParticleEmitter2Pivots(model);
+
+    if (!sawGEOS && model.particleEmitter2s.empty()) {
         throw std::runtime_error("No GEOS chunk found. This may be a non-geometry or unsupported model.");
     }
 
-    if (model.vertexCount == 0) {
+    if (model.vertexCount == 0 && model.particleEmitter2s.empty()) {
         throw std::runtime_error("No GEOS/VRTX vertices found. Pure particle/ribbon effects cannot produce a precise geometry radius.");
     }
 
@@ -819,6 +1011,57 @@ bool AnyLayerVisible(const std::vector<const Image*>& images, double u, double v
     return false;
 }
 
+double FiniteOrZero(double value) {
+    return std::isfinite(value) ? value : 0.0;
+}
+
+bool ParticleEmitter2CanEmit(const ParticleEmitter2& emitter) {
+    return FiniteOrZero(emitter.emissionRate) > 0.0
+        || FiniteOrZero(emitter.maxAnimatedEmissionRate) > 0.0
+        || emitter.squirt;
+}
+
+double ParticleEmitter2HorizontalVelocityFactor(double latitudeDegrees) {
+    constexpr double pi = 3.14159265358979323846;
+    const double latitude = std::clamp(std::abs(FiniteOrZero(latitudeDegrees)), 0.0, 180.0);
+    if (latitude >= 90.0) {
+        return 1.0;
+    }
+
+    return std::sin(latitude * pi / 180.0);
+}
+
+double EstimateParticleEmitter2RadiusXY(const ParticleEmitter2& emitter) {
+    const double length = std::abs(FiniteOrZero(emitter.length));
+    const double width = std::abs(FiniteOrZero(emitter.width));
+    const double emitterFootprintRadius = std::hypot(length, width) * 0.5;
+    const double billboardRadius = std::abs(FiniteOrZero(emitter.maxSegmentScaling)) * 0.5;
+
+    const double speed = std::abs(FiniteOrZero(emitter.speed));
+    const double lifespan = std::max(0.0, FiniteOrZero(emitter.lifespan));
+    const double travelRadius = speed * lifespan * ParticleEmitter2HorizontalVelocityFactor(emitter.latitude);
+
+    return emitterFootprintRadius + billboardRadius + travelRadius;
+}
+
+void AddDiscXY(Bounds& bounds, const Vec3& center, double radiusXY, double halfHeight) {
+    if (!std::isfinite(radiusXY) || radiusXY < 0.0) {
+        return;
+    }
+
+    const double z0 = center.z - std::max(0.0, FiniteOrZero(halfHeight));
+    const double z1 = center.z + std::max(0.0, FiniteOrZero(halfHeight));
+
+    bounds.AddPoint(center.x - radiusXY, center.y, z0);
+    bounds.AddPoint(center.x + radiusXY, center.y, z1);
+    bounds.AddPoint(center.x, center.y - radiusXY, z0);
+    bounds.AddPoint(center.x, center.y + radiusXY, z1);
+
+    // Cardinal samples update the box; this keeps the circular radius correct
+    // when the emitter pivot is offset from the model origin.
+    bounds.radiusXY = std::max(bounds.radiusXY, std::hypot(center.x, center.y) + radiusXY);
+}
+
 VisualResult ComputeVisibleBounds(const Model& model, const Options& options) {
     VisualResult result;
     std::unordered_map<std::uint32_t, Image> imageCache;
@@ -894,6 +1137,7 @@ VisualResult ComputeVisibleBounds(const Model& model, const Options& options) {
                     const double x = a.x * w0 + b.x * w1 + c.x * w2;
                     const double y = a.y * w0 + b.y * w1 + c.y * w2;
                     const double z = a.z * w0 + b.z * w1 + c.z * w2;
+                    result.textured.AddPoint(x, y, z);
                     result.visual.AddPoint(x, y, z);
                     ++result.sampleCount;
                 }
@@ -901,8 +1145,25 @@ VisualResult ComputeVisibleBounds(const Model& model, const Options& options) {
         }
     }
 
-    if (result.sampleCount == 0) {
-        result.warnings.push_back("No visible textured samples were found; suggested range falls back to geometry radius.");
+    for (const ParticleEmitter2& emitter : model.particleEmitter2s) {
+        if (!ParticleEmitter2CanEmit(emitter)) {
+            continue;
+        }
+
+        const double radiusXY = EstimateParticleEmitter2RadiusXY(emitter);
+        if (!std::isfinite(radiusXY) || radiusXY <= 0.0) {
+            continue;
+        }
+
+        const double halfHeight = std::abs(FiniteOrZero(emitter.maxSegmentScaling)) * 0.5
+            + std::abs(FiniteOrZero(emitter.gravity)) * std::max(0.0, FiniteOrZero(emitter.lifespan)) * std::max(0.0, FiniteOrZero(emitter.lifespan)) * 0.5;
+        AddDiscXY(result.particles, emitter.pivot, radiusXY, halfHeight);
+        AddDiscXY(result.visual, emitter.pivot, radiusXY, halfHeight);
+        ++result.particleEmitter2EstimatedCount;
+    }
+
+    if (result.sampleCount == 0 && result.particleEmitter2EstimatedCount == 0) {
+        result.warnings.push_back("No visible textured samples or active ParticleEmitter2 estimates were found; suggested range falls back to geometry radius.");
     }
 
     return result;
@@ -915,8 +1176,8 @@ void PrintHelp() {
         << "                     [--texture-root <dir>]\n"
         << "\n"
         << "Reads Warcraft III MDX geometry. By default it also samples referenced BLP\n"
-        << "textures and ignores transparent/black pixels to estimate the visible range\n"
-        << "of ground decals more closely than a raw vertex radius.\n"
+        << "textures and estimates PRE2 ParticleEmitter2 bounds to approximate visible\n"
+        << "effect range more closely than a raw vertex radius.\n"
         << "\n"
         << "Options:\n"
         << "  --scale <number>          Apply a model scale to suggested ranges.\n"
@@ -933,7 +1194,7 @@ struct ChosenRange {
 };
 
 ChosenRange ChooseRange(const Model& model, const VisualResult& visual, const Options& options) {
-    if (!options.geometryOnly && visual.sampleCount > 0) {
+    if (!options.geometryOnly && visual.visual.pointCount > 0) {
         return { visual.visual.radiusXY, true };
     }
     return { model.geometry.radiusXY, false };
@@ -951,13 +1212,22 @@ void PrintTextResult(const fs::path& path, const Model& model, const VisualResul
     std::cout << "rangeMode: " << (chosen.visual ? "visual" : "geometry") << "\n";
     std::cout << "suggestedJassRange: " << static_cast<long long>(std::ceil(scaledChosen)) << "\n";
 
-    if (!options.geometryOnly && visual.sampleCount > 0) {
+    if (!options.geometryOnly && visual.visual.pointCount > 0) {
         std::cout << "visualRadiusXY: " << visual.visual.radiusXY << "\n";
         std::cout << "scaledVisualRadiusXY: " << (visual.visual.radiusXY * options.scale) << "\n";
         std::cout << "visualDiameterX: " << (visual.visual.maxX - visual.visual.minX) << "\n";
         std::cout << "visualDiameterY: " << (visual.visual.maxY - visual.visual.minY) << "\n";
     } else {
         std::cout << "visualRadiusXY: unavailable\n";
+    }
+
+    std::cout << "particleEmitter2Count: " << model.particleEmitter2s.size() << "\n";
+    std::cout << "particleEmitter2EstimatedCount: " << visual.particleEmitter2EstimatedCount << "\n";
+    if (!options.geometryOnly && visual.particles.pointCount > 0) {
+        std::cout << "particleRadiusXY: " << visual.particles.radiusXY << "\n";
+        std::cout << "scaledParticleRadiusXY: " << (visual.particles.radiusXY * options.scale) << "\n";
+    } else {
+        std::cout << "particleRadiusXY: unavailable\n";
     }
 
     std::cout << "geometryRadiusXY: " << model.geometry.radiusXY << "\n";
@@ -986,7 +1256,7 @@ void PrintJsonResult(const fs::path& path, const Model& model, const VisualResul
         << "  \"rangeMode\": \"" << (chosen.visual ? "visual" : "geometry") << "\",\n"
         << "  \"suggestedJassRange\": " << static_cast<long long>(std::ceil(scaledChosen)) << ",\n";
 
-    if (!options.geometryOnly && visual.sampleCount > 0) {
+    if (!options.geometryOnly && visual.visual.pointCount > 0) {
         std::cout
             << "  \"visualRadiusXY\": " << visual.visual.radiusXY << ",\n"
             << "  \"scaledVisualRadiusXY\": " << (visual.visual.radiusXY * options.scale) << ",\n"
@@ -998,6 +1268,19 @@ void PrintJsonResult(const fs::path& path, const Model& model, const VisualResul
             << "  \"scaledVisualRadiusXY\": null,\n"
             << "  \"visualDiameterX\": null,\n"
             << "  \"visualDiameterY\": null,\n";
+    }
+
+    std::cout
+        << "  \"particleEmitter2Count\": " << model.particleEmitter2s.size() << ",\n"
+        << "  \"particleEmitter2EstimatedCount\": " << visual.particleEmitter2EstimatedCount << ",\n";
+    if (!options.geometryOnly && visual.particles.pointCount > 0) {
+        std::cout
+            << "  \"particleRadiusXY\": " << visual.particles.radiusXY << ",\n"
+            << "  \"scaledParticleRadiusXY\": " << (visual.particles.radiusXY * options.scale) << ",\n";
+    } else {
+        std::cout
+            << "  \"particleRadiusXY\": null,\n"
+            << "  \"scaledParticleRadiusXY\": null,\n";
     }
 
     std::cout
